@@ -12,6 +12,18 @@ import {
 
   getAllAnalyses,
 
+  compareBeforeAfter,
+
+  getProductSnapshots,
+
+  enqueueAnalysisJob,
+
+  getAnalysisJobStatus,
+
+  resumeAnalysisJob,
+
+  streamAnalysisJob,
+
 } from "../controllers/analysisController";
 
 import {
@@ -26,6 +38,11 @@ const router =
  RUN ALL PRODUCT ANALYSES
  =====================================
 */
+
+router.post("/jobs", protect, enqueueAnalysisJob);
+router.get("/jobs/:jobId", protect, getAnalysisJobStatus);
+router.post("/jobs/:jobId/resume", protect, resumeAnalysisJob);
+router.get("/jobs/:jobId/stream", protect, streamAnalysisJob);
 
 router.post(
   "/run-all",
@@ -61,6 +78,22 @@ router.post(
   protect,
 
   runProductAnalysis
+);
+
+router.post(
+  "/compare/:productId",
+
+  protect,
+
+  compareBeforeAfter
+);
+
+router.get(
+  "/snapshots/:productId",
+
+  protect,
+
+  getProductSnapshots
 );
 
 /*

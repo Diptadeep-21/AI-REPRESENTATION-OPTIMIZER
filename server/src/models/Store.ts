@@ -1,19 +1,14 @@
 import mongoose, { Schema, Document } from "mongoose";
+import { StorePoliciesSummary } from "../schemas/productSchema";
 
-export interface IStore
-  extends Document {
-
-  owner:
-    mongoose.Types.ObjectId;
-
+export interface IStore extends Document {
+  owner: mongoose.Types.ObjectId;
   storeName: string;
-
   shopifyDomain: string;
-
-  accessToken: string;
-
+  accessToken?: string;
   isConnected: boolean;
-
+  policies?: StorePoliciesSummary;
+  lastSyncedAt?: Date;
   createdAt: Date;
 }
 
@@ -28,21 +23,30 @@ const storeSchema = new Schema<IStore>(
       type: String,
       required: true,
     },
-
     shopifyDomain: {
       type: String,
       required: true,
       unique: true,
     },
-
     accessToken: {
       type: String,
-      required: true,
+      required: false,
+      default: "",
     },
-
     isConnected: {
       type: Boolean,
       default: true,
+    },
+    policies: {
+      refund: { type: Boolean, default: false },
+      shipping: { type: Boolean, default: false },
+      warranty: { type: Boolean, default: false },
+      privacy: { type: Boolean, default: false },
+      terms: { type: Boolean, default: false },
+      pages: { type: [Schema.Types.Mixed], default: [] },
+    },
+    lastSyncedAt: {
+      type: Date,
     },
   },
   {
@@ -50,7 +54,4 @@ const storeSchema = new Schema<IStore>(
   }
 );
 
-export default mongoose.model<IStore>(
-  "Store",
-  storeSchema
-);
+export default mongoose.model<IStore>("Store", storeSchema);

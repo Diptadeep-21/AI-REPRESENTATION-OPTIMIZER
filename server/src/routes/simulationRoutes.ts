@@ -1,25 +1,10 @@
 import express from "express";
-import {
-  protect,
-} from "../middleware/authMiddleware";
+import { protect } from "../middleware/authMiddleware";
+import { simulateQuery, getSimulationHistory } from "../controllers/simulationController";
 
-import {
-  simulateQuery
-}
-from "../controllers/simulationController";
+const router = express.Router();
 
-const router =
-  express.Router();
-
-/*
- =====================================
- AI SHOPPING SIMULATION
- =====================================
-*/
-
-router.post(
-  "/query", protect,
-  simulateQuery
-);
+router.post("/query", protect, simulateQuery);
+router.get("/history", protect, getSimulationHistory);
 
 export default router;

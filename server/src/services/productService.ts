@@ -11,22 +11,33 @@ import {
  =====================================
 */
 
-export const getAllProductsService =
-  async (
-    userId: string
-  ) => {
+export const getAllProductsService = async (
+  userId: string,
+  options: { page?: number; limit?: number } = {}
+) => {
+  const store = await getCurrentStore(userId);
+  const page = Math.max(1, options.page || 1);
+  const limit = Math.min(200, Math.max(1, options.limit || 100));
+  const skip = (page - 1) * limit;
 
-    const store =
-      await getCurrentStore(
-        userId
-      );
+  const [items, total] = await Promise.all([
+    Product.find({ storeId: store._id })
+      .sort({ createdAt: -1 })
+      .skip(skip)
+      .limit(limit),
+    Product.countDocuments({ storeId: store._id }),
+  ]);
 
-    return await Product.find({
-
-      storeId:
-        store._id,
-    });
+  return {
+    items,
+    pagination: {
+      page,
+      limit,
+      total,
+      totalPages: Math.ceil(total / limit),
+    },
   };
+};
 
 /*
  =====================================

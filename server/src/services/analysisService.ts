@@ -1,160 +1,150 @@
 import Product from "../models/Product";
-
 import Analysis from "../models/Analysis";
+import { calculateScoresFromFindings } from "../analysis/scoringEngine";
+import { evaluateProductDeterministically } from "../analysis/deterministicEvaluator";
+import { generateRankedSuggestions } from "../analysis/recommendationEngine";
+import { analyzeWithAI, buildDeterministicFallback } from "../integrations/aiService";
+import { getCurrentStore } from "../utils/getCurrentStore";
+import { computeProductContentHash } from "../utils/normalizeProduct";
 
-import { calculateProductScores }
-from "../analysis/scoringEngine";
+export const analyzeProduct = async (
+  userId: string,
+  productId: string,
+  options: {
+    snapshotType?: "baseline" | "after_edit";
+    jobId?: string;
+    skipLlm?: boolean;
+    skipLlmReason?: string;
+  } = {}
+) => {
+  const store = await getCurrentStore(userId);
 
-import { detectProductIssues }
-from "../analysis/issueDetector";
+  const product = await Product.findOne({
+    _id: productId,
+    storeId: store._id,
+  });
 
-import { generateRecommendations }
-from "../analysis/recommendationEngine";
+  if (!product) {
+    throw new Error("Product not found");
+  }
 
-import { analyzeWithAI }
-from "../integrations/aiService";
+  const { findings } = evaluateProductDeterministically(product, store.policies as any);
+  const scores = calculateScoresFromFindings(product, findings);
+  const rankedSuggestions = generateRankedSuggestions(findings);
+  const issues = findings.map((f) => f.message);
+  const recommendations = rankedSuggestions.map((s) => s.action);
 
-import {
-  getCurrentStore,
-} from "../utils/getCurrentStore";
-
-export const analyzeProduct =
-  async (
-
-    userId: string,
-
-    productId: string
-  ) => {
-
-    /*
-     =====================================
-     CURRENT MERCHANT STORE
-     =====================================
-    */
-
-    const store =
-      await getCurrentStore(
-        userId
-      );
-
-    /*
-     =====================================
-     FETCH PRODUCT
-     =====================================
-    */
-
-    const product =
-      await Product.findOne({
-
-        _id: productId,
-
-        storeId:
-          store._id,
-      });
-
-    if (!product) {
-
-      throw new Error(
-        "Product not found"
-      );
-    }
-
-    /*
-     =====================================
-     DETERMINISTIC SCORING
-     =====================================
-    */
-
-    const scores =
-      calculateProductScores(
-        product
-      );
-
-    /*
-     =====================================
-     ISSUE DETECTION
-     =====================================
-    */
-
-    const issues =
-      detectProductIssues(
-
-        product,
-
-        scores
-      );
-
-    /*
-     =====================================
-     RECOMMENDATIONS
-     =====================================
-    */
-
-    const recommendations =
-      generateRecommendations(
-        issues
-      );
-
-    /*
-     =====================================
-     AI ANALYSIS
-     =====================================
-    */
-
-    const aiInsights =
-      await analyzeWithAI({
-
-        product,
-
+  const aiInsights = options.skipLlm
+    ? buildDeterministicFallback(
+        product.toObject(),
         scores,
-
         issues,
-
+        options.skipLlmReason || "Skipped LLM evaluation"
+      )
+    : await analyzeWithAI({
+        product: product.toObject(),
+        scores,
+        issues,
         recommendations,
       });
 
-    /*
-     =====================================
-     SAVE ANALYSIS
-     =====================================
-    */
+  const latest = await Analysis.findOne({
+    productId: product._id,
+    storeId: store._id,
+  })
+    .sort({ version: -1, createdAt: -1 })
+    .lean();
 
-    const analysis =
-      await Analysis.findOneAndUpdate(
+  const nextVersion = latest ? (latest.version || 1) + 1 : 1;
+  const status = aiInsights.status === "degraded" ? "degraded" : "ok";
 
-        {
-          productId:
-            product._id,
+  const analysis = await Analysis.create({
+    productId: product._id,
+    storeId: product.storeId,
+    jobId: options.jobId || "",
+    version: nextVersion,
+    snapshotType: options.snapshotType || "baseline",
+    status,
+    degradedReason: aiInsights.degradedReason || null,
+    scores,
+    deterministicFindings: findings,
+    rankedSuggestions,
+    issues,
+    recommendations,
+    aiInsights,
+    analyzedAt: new Date(),
+  });
 
-          storeId:
-            product.storeId,
-        },
+  return analysis;
+};
 
-        {
-          productId:
-            product._id,
+export const compareBeforeAfterService = async (
+  userId: string,
+  productId: string,
+  edits: {
+    title?: string;
+    description?: string;
+    tags?: string[];
+    vendor?: string;
+  }
+) => {
+  const store = await getCurrentStore(userId);
+  const product = await Product.findOne({ _id: productId, storeId: store._id });
 
-          storeId:
-            product.storeId,
+  if (!product) {
+    throw new Error("Product not found");
+  }
 
-          scores,
+  // Ensure a baseline "before" snapshot exists
+  let before = await Analysis.findOne({
+    productId: product._id,
+    storeId: store._id,
+  })
+    .sort({ version: -1, createdAt: -1 })
+    .lean();
 
-          issues,
+  if (!before) {
+    const created = await analyzeProduct(userId, productId, { snapshotType: "baseline" });
+    before = created.toObject();
+  }
 
-          recommendations,
+  // Apply edits to product and persist updated contentHash
+  if (typeof edits.title === "string" && edits.title.trim()) {
+    product.title = edits.title.trim();
+  }
+  if (typeof edits.description === "string") {
+    product.description = edits.description.trim();
+  }
+  if (Array.isArray(edits.tags)) {
+    product.tags = edits.tags.map((t) => String(t).trim()).filter(Boolean);
+  }
+  if (typeof edits.vendor === "string") {
+    product.vendor = edits.vendor.trim();
+  }
+  product.contentHash = computeProductContentHash({
+    title: product.title,
+    description: product.description,
+    price: product.price,
+    tags: product.tags,
+    category: product.category,
+    vendor: product.vendor,
+  });
+  await product.save();
 
-          aiInsights,
+  const afterDoc = await analyzeProduct(userId, productId, { snapshotType: "after_edit" });
+  const after = afterDoc.toObject();
 
-          analyzedAt:
-            new Date(),
-        },
-
-        {
-          upsert: true,
-
-          new: true,
-        }
-      );
-
-    return analysis;
+  const scoreDiff = {
+    overall: after.scores.overallScore - before.scores.overallScore,
+    discoverability: after.scores.discoverabilityScore - before.scores.discoverabilityScore,
+    trust: after.scores.trustScore - before.scores.trustScore,
+    conversionRisk:
+      (after.scores.conversionRiskScore ?? 0) - (before.scores.conversionRiskScore ?? 0),
   };
+
+  return {
+    before,
+    after,
+    scoreDiff,
+  };
+};

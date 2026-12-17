@@ -20,32 +20,19 @@ import {
  =====================================
 */
 
-export const getAllProducts =
-  asyncHandler(
+export const getAllProducts = asyncHandler(async (req: any, res: Response) => {
+  const page = req.query.page ? Number(req.query.page) : 1;
+  const limit = req.query.limit ? Number(req.query.limit) : 100;
 
-    async (
-      req: any,
-      res: Response
-    ) => {
+  const result = await getAllProductsService(req.user._id, { page, limit });
 
-      const products =
-        await getAllProductsService(
-
-          req.user._id
-        );
-
-      res.status(200).json({
-
-        success: true,
-
-        count:
-          products.length,
-
-        data:
-          products,
-      });
-    }
-  );
+  res.status(200).json({
+    success: true,
+    count: result.items.length,
+    pagination: result.pagination,
+    data: result.items,
+  });
+});
 
 /*
  =====================================

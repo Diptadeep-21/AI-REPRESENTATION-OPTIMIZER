@@ -6,10 +6,10 @@ import { getProductsIntelligence } from "@/services/productService";
 import { runSimulation } from "@/services/simulationService";
 
 const AGENTS = [
-  "GPT-4o Shopping",
+  "ChatGPT-style",
+  "Claude-style",
+  "Perplexity-style",
   "Gemini 1.5 Pro",
-  "Perplexity AI",
-  "Claude 3.5",
 ];
 
 export default function SimulationPage() {
@@ -20,7 +20,8 @@ export default function SimulationPage() {
   });
 
   const [query, setQuery]     = useState("best waterproof hiking boots");
-  const [agent, setAgent]     = useState("GPT-4o Shopping");
+  const [agent, setAgent]     = useState("ChatGPT-style");
+  const [trials, setTrials]   = useState(3);
   const [product, setProduct] = useState<string>("");
   const [running, setRunning] = useState(false);
   const [ran, setRan]         = useState(false);
@@ -36,7 +37,7 @@ export default function SimulationPage() {
     try {
       setRunning(true);
       setRan(false);
-      const result = await runSimulation({ query, product, agent });
+      const result = await runSimulation({ query, product, agent, trials });
       setSimulationResult(result);
       setRan(true);
     } catch (error) {
@@ -227,12 +228,14 @@ export default function SimulationPage() {
         <div className="sim-hd">
           <p className="sim-eyebrow">Testing</p>
           <h1 className="sim-title">AI simulation</h1>
-          <p className="sim-sub">See how your product ranks against real shopping queries across AI agents</p>
+          <p className="sim-sub">
+            Prompt-configured AI shopping persona simulation against catalog competitors (not live commercial AI products).
+          </p>
         </div>
 
         {/* ── Config ── */}
         <div className="sim-config">
-          <div className="sim-config-label">Simulation parameters</div>
+          <div className="sim-config-label">Simulation parameters (Persona-based, N-trial consistency)</div>
 
           <div className="sim-config-grid">
 
@@ -247,19 +250,32 @@ export default function SimulationPage() {
             </div>
 
             <div className="sim-field">
-              <label className="sim-label">AI agent</label>
+              <label className="sim-label">Simulated Persona</label>
               <select className="sim-select" value={agent} onChange={(e) => setAgent(e.target.value)}>
-                {AGENTS.map((a) => <option key={a}>{a}</option>)}
+                {AGENTS.map((a) => <option key={a} value={a}>{a} (Persona)</option>)}
               </select>
             </div>
 
             <div className="sim-field">
-              <label className="sim-label">Your product</label>
-              <select className="sim-select" value={product} onChange={(e) => setProduct(e.target.value)}>
-                {products?.map((p: any) => (
-                  <option key={p.productId} value={p.productId}>{p.title}</option>
-                ))}
-              </select>
+              <label className="sim-label">Your product (Trials: {trials})</label>
+              <div style={{ display: "flex", gap: 8 }}>
+                <select className="sim-select" value={product} onChange={(e) => setProduct(e.target.value)}>
+                  {products?.map((p: any) => (
+                    <option key={p.productId} value={p.productId}>{p.title}</option>
+                  ))}
+                </select>
+                <select
+                  className="sim-select"
+                  style={{ width: 80 }}
+                  value={trials}
+                  onChange={(e) => setTrials(Number(e.target.value))}
+                  aria-label="Trials"
+                >
+                  {[1, 3, 5].map((n) => (
+                    <option key={n} value={n}>{n}x</option>
+                  ))}
+                </select>
+              </div>
             </div>
 
             <button className="sim-run-btn" onClick={handleRun} disabled={running}>
@@ -304,6 +320,17 @@ export default function SimulationPage() {
 
         {/* ── Results ── */}
         {ran && data && (
+          <>
+            {data.personaDisclaimer && (
+              <div style={{ padding: "10px 14px", borderRadius: 10, background: "rgba(138,168,232,0.08)", border: "1px solid rgba(138,168,232,0.25)", fontSize: 12, color: "var(--blue)" }}>
+                {data.personaDisclaimer}
+              </div>
+            )}
+            {data.status === "degraded" && (
+              <div style={{ padding: "10px 14px", borderRadius: 10, background: "rgba(232,168,56,0.1)", border: "1px solid rgba(232,168,56,0.3)", fontSize: 12, color: "var(--amber)" }}>
+                Degraded simulation result (deterministic fallback used): {data.degradedReason || "LLM unavailable"}
+              </div>
+            )}
           <div className="sim-results">
 
             <div className="sim-col">
@@ -317,7 +344,9 @@ export default function SimulationPage() {
                   <div className="rank-display">
                     <div className="rank-num">#{data?.rankedAt}</div>
                     <div className="rank-info">
-                      <div className="rank-total">Ranked among {data?.totalResults} products</div>
+                      <div className="rank-total">
+                        {data?.recommended ? "Recommended" : "Not recommended"} · Consistency: {data?.consistency || "—"} · Ranked among {data?.totalResults} candidates
+                      </div>
                       <div>
                         <span className="rank-confidence" style={{ color: confidenceColor }}>
                           Confidence: {data?.confidenceScore}%
@@ -374,6 +403,7 @@ export default function SimulationPage() {
             </div>
 
           </div>
+          </>
         )}
 
       </div>

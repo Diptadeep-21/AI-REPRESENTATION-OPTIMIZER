@@ -1,11 +1,11 @@
 "use client";
 
 import { useState, useEffect } from "react";
-import { useQuery } from "@tanstack/react-query";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useRouter } from "next/navigation";
 import ScoreCard from "@/components/dashboard/ScoreCard";
 import { getDashboardOverview } from "@/services/dashboardService";
-import { getAllAnalyses } from "@/lib/api/analysis";
+import { getAllAnalyses, runAllAnalyses } from "@/services/analysisService";
 import { useAuth } from "@/providers/AuthProvider";
 import Link from "next/link";
 
@@ -113,8 +113,9 @@ function Sparkline({ data }: { data: { day: string; score: number }[] }) {
 // ── Main component ─────────────────────────────────────────────────────────
 export default function DashboardPage() {
   const router = useRouter();
+  const queryClient = useQueryClient();
 
-  const { data, isLoading } = useQuery({
+  const { data, isLoading, isError } = useQuery({
     queryKey: ["dashboard-overview"],
     queryFn: getDashboardOverview,
   });
@@ -147,27 +148,36 @@ export default function DashboardPage() {
     return () => clearInterval(interval);
   }, []);
 
-  const handleRunScan = () => {
-    if (!scanKey) return;
+  const handleRunScan = async () => {
+    if (!scanKey || scanning) return;
     setScanning(true);
-    const now = new Date().toISOString();
-    // Simulate scan duration — swap this for an actual await apiClient.post('/scan') call when ready
-    setTimeout(() => {
+    try {
+      await runAllAnalyses();
+      const now = new Date().toISOString();
       localStorage.setItem(scanKey, now);
       setLastScanAt(now);
+      await queryClient.invalidateQueries({ queryKey: ["dashboard-overview"] });
+      await queryClient.invalidateQueries({ queryKey: ["analyses"] });
+    } catch (e) {
+      console.error("Store scan failed", e);
+    } finally {
       setScanning(false);
-    }, 1400);
+    }
   };
 
-  // Scores
-  const aiReadinessScore    = data?.scores?.semanticScore        || 0;
+  // Scores (strictly from stored backend data)
+  const aiReadinessScore     = data?.scores?.overallScore         || data?.scores?.semanticScore || 0;
   const discoverabilityScore = data?.scores?.discoverabilityScore || 0;
   const trustScore           = data?.scores?.trustScore           || 0;
   const comparisonScore      = Math.round((aiReadinessScore + discoverabilityScore + trustScore) / 3) || 0;
   const totalStores          = data?.totalStores   || 0;
   const totalProducts        = data?.totalProducts || 0;
 
-  const weeklyDeltas = { aiReadiness: 12, discoverability: 8, trust: 5, comparison: 7 };
+  const degradedCount = (analyses ?? []).filter(
+    (a: any) => a.status === "degraded" || a.aiInsights?.status === "degraded"
+  ).length;
+
+  const weeklyDeltas = { aiReadiness: 0, discoverability: 0, trust: 0, comparison: 0 };
 
   const recentIssues: Issue[] =
     analyses
@@ -196,11 +206,13 @@ export default function DashboardPage() {
     { category: "Discoverability", score: discoverabilityScore,issues: recentIssues.filter((i) => i.issue.toLowerCase().includes("semantic")).length,  color: "#e05555" },
   ];
 
-  const weeklyTrend = [
-    { day: "Mon", score: 58 }, { day: "Tue", score: 61 }, { day: "Wed", score: 64 },
-    { day: "Thu", score: 67 }, { day: "Fri", score: 72 }, { day: "Sat", score: 76 },
-    { day: "Sun", score: aiReadinessScore },
-  ];
+  const weeklyTrend = (analyses ?? []).slice(0, 7).reverse().map((a: any, idx: number) => ({
+    day: `#${idx + 1}`,
+    score: a.scores?.overallScore ?? 0,
+  }));
+  if (weeklyTrend.length < 2) {
+    weeklyTrend.unshift({ day: "Base", score: aiReadinessScore });
+  }
 
   const topProducts: Product[] =
     analyses
@@ -557,6 +569,22 @@ export default function DashboardPage() {
         </div>
 
         {/* ── Alert banner ── */}
+        {isError && (
+          <div className="alert-banner">
+            <span className="alert-dot" />
+            <span className="alert-strong">Failed to load dashboard overview</span>
+            <span className="alert-muted">Verify the backend server is running.</span>
+          </div>
+        )}
+
+        {degradedCount > 0 && (
+          <div className="alert-banner" style={{ borderColor: "rgba(232,168,56,0.35)" }}>
+            <span className="alert-dot" style={{ background: "var(--amber)" }} />
+            <span className="alert-strong">{degradedCount} degraded result(s)</span>
+            <span className="alert-muted">LLM evaluation fell back to deterministic-only scoring for these products.</span>
+          </div>
+        )}
+
         {criticalCount > 0 && (
           <div className="alert">
             <div className="alert-dot" />

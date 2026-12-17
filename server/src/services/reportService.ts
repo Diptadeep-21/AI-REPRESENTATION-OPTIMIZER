@@ -1,17 +1,16 @@
 import Analysis from "../models/Analysis";
+import { getCurrentStore } from "../utils/getCurrentStore";
 
-export const getReportsService =
-  async () => {
+export const getReportsService = async (userId?: string) => {
+  let filter: Record<string, any> = {};
+  if (userId) {
+    const store = await getCurrentStore(userId);
+    filter = { storeId: store._id };
+  }
 
-    /*
-    =====================================
-    FETCH ANALYSES
-    =====================================
-    */
-
-    const analyses =
-      await Analysis.find()
-        .populate("productId");
+  const analyses = await Analysis.find(filter)
+    .sort({ createdAt: -1 })
+    .populate("productId");
 
     /*
     =====================================

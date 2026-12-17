@@ -1,919 +1,241 @@
-from fastapi import APIRouter
+import json
+from collections import Counter
+from pathlib import Path
+from typing import Any, Dict, List, Optional
 
-import re
+from fastapi import APIRouter
+from pydantic import BaseModel, Field, ValidationError
+
+from app.services.llm_service import ask_llm_json, DEFAULT_MODEL
 
 router = APIRouter()
+PROMPTS_DIR = Path(__file__).resolve().parents[3] / "prompts"
 
+PERSONA_LABELS = {
+    "GPT-4o Shopping": "ChatGPT-style shopping persona",
+    "ChatGPT-style": "ChatGPT-style shopping persona",
+    "Claude 3.5": "Claude-style shopping persona",
+    "Claude-style": "Claude-style shopping persona",
+    "Perplexity AI": "Perplexity-style shopping persona",
+    "Perplexity-style": "Perplexity-style shopping persona",
+    "Gemini 1.5 Pro": "Gemini-style shopping persona",
+}
 
-"""
-=========================================================
-TEXT NORMALIZATION
-=========================================================
-"""
-
-
-def normalize_text(text):
-
-    if not text:
-        return ""
-
-    text = text.lower()
-
-    text = re.sub(
-        r"<[^>]*>",
-        " ",
-        text
-    )
-
-    text = re.sub(
-        r"[^a-z0-9\s]",
-        " ",
-        text
-    )
-
-    text = re.sub(
-        r"\s+",
-        " ",
-        text
-    )
-
-    return text.strip()
-
-
-"""
-=========================================================
-INTENT DETECTION
-=========================================================
-"""
-
-
-INTENT_MAP = {
-
-    "minimal": [
-        "minimal",
-        "simple",
-        "basic",
-        "clean",
+CATEGORY_QUERIES: Dict[str, List[str]] = {
+    "footwear": [
+        "best running shoes for flat feet",
+        "waterproof hiking boots for wet trails",
+        "lightweight breathable trail running shoes",
     ],
-
-    "premium": [
-        "premium",
-        "luxury",
-        "best",
-        "high-end",
-        "professional",
+    "electronics": [
+        "best noise cancelling wireless headphones under 150",
+        "long battery life smartwatch for fitness tracking",
+        "portable usb-c hub compatible with macbook pro",
     ],
-
-    "beginner": [
-        "beginner",
-        "starter",
-        "easy",
-        "affordable",
+    "apparel": [
+        "warm waterproof winter jacket for hiking",
+        "breathable merino wool base layer for cold weather",
+        "durable everyday organic cotton hoodie",
     ],
-
-    "accessory": [
-        "accessory",
-        "accessories",
-        "gear",
-        "wax",
+    "snowboard": [
+        "best all-mountain snowboard for intermediate riders",
+        "lightweight freeride snowboard for deep powder",
+        "durable snowboard bindings for park and trail",
     ],
-
-    "winter": [
-        "winter",
-        "snow",
-        "outdoor",
-        "sports",
-    ],
-
-    "performance": [
-        "performance",
-        "advanced",
-        "pro",
-        "elite",
+    "default": [
+        "best value everyday product with warranty",
+        "top rated durable gear for outdoor use",
+        "high quality gift with fast shipping",
     ],
 }
 
 
-def detect_query_intents(query):
-
-    query = normalize_text(query)
-
-    intents = []
-
-    for intent, keywords in INTENT_MAP.items():
-
-        for keyword in keywords:
-
-            if keyword in query:
-
-                intents.append(intent)
-
-                break
-
-    return intents
+class TrialOutput(BaseModel):
+    recommended: bool
+    rank: int = Field(ge=1)
+    totalCandidates: int = Field(ge=1)
+    confidenceScore: int = Field(ge=0, le=100)
+    drivingAttributes: List[str] = Field(default_factory=list)
+    missedAttributes: List[str] = Field(default_factory=list)
+    reasoning: str = ""
 
 
-"""
-=========================================================
-SIMULATION ROUTE
-=========================================================
-"""
+class SimulateRequest(BaseModel):
+    query: str
+    agent: str = "ChatGPT-style"
+    analysis: Dict[str, Any]
+    competitors: List[Dict[str, Any]] = Field(default_factory=list)
+    trials: int = Field(default=3, ge=1, le=5)
+
+
+def _load_sim_prompt(persona_name: str, query: str) -> str:
+    prompt_path = PROMPTS_DIR / "simulation_persona_v1.md"
+    if prompt_path.exists():
+        template = prompt_path.read_text(encoding="utf-8")
+        return template.replace("{persona_name}", persona_name).replace("{query}", query)
+    return (
+        f"You are simulating a {persona_name} for query '{query}'. "
+        "Return ONLY JSON with recommended, rank, totalCandidates, confidenceScore, "
+        "drivingAttributes, missedAttributes, reasoning."
+    )
+
+
+def _compact_product(p: Dict[str, Any]) -> Dict[str, Any]:
+    return {
+        "title": p.get("title", "Untitled"),
+        "description": str(p.get("description", ""))[:500],
+        "price": p.get("price", 0),
+        "currency": p.get("currency", "USD"),
+        "category": p.get("category", ""),
+        "tags": p.get("tags", [])[:10],
+        "vendor": p.get("vendor", ""),
+        "metadata": p.get("metadata", {}),
+    }
+
+
+def _heuristic_fallback_trial(
+    target: Dict[str, Any],
+    competitors: List[Dict[str, Any]],
+    query: str,
+    scores: Dict[str, Any],
+) -> TrialOutput:
+    query_tokens = {t for t in query.lower().split() if len(t) > 2}
+
+    def _score_candidate(p: Dict[str, Any], base_score: int) -> float:
+        text = f"{p.get('title', '')} {p.get('description', '')} {' '.join(p.get('tags', []))}".lower()
+        overlap = sum(1 for tok in query_tokens if tok in text)
+        return base_score * 0.5 + overlap * 12.0
+
+    target_val = _score_candidate(target, int(scores.get("overallScore", 50)))
+    ranked_list = [("target", target_val)]
+    for idx, comp in enumerate(competitors):
+        ranked_list.append((f"comp-{idx}", _score_candidate(comp, 60)))
+
+    ranked_list.sort(key=lambda x: x[1], reverse=True)
+    rank = next(i + 1 for i, (k, _) in enumerate(ranked_list) if k == "target")
+    total = len(ranked_list)
+    recommended = rank == 1 and target_val >= 45
+    confidence = max(10, min(95, int(target_val)))
+
+    driving = []
+    missed = []
+    if target.get("vendor"):
+        driving.append("vendor")
+    else:
+        missed.append("vendor")
+    if len(str(target.get("description", ""))) >= 100:
+        driving.append("description_depth")
+    else:
+        missed.append("description_depth")
+    if target.get("tags"):
+        driving.append("tags")
+    else:
+        missed.append("tags")
+
+    return TrialOutput(
+        recommended=recommended,
+        rank=rank,
+        totalCandidates=total,
+        confidenceScore=confidence,
+        drivingAttributes=driving,
+        missedAttributes=missed,
+        reasoning=f"Fallback deterministic comparison (LLM unavailable): ranked {rank}/{total} for '{query}'.",
+    )
+
+
+@router.get("/simulate/queries")
+def get_category_queries(category: str = "default"):
+    key = category.lower()
+    for k in CATEGORY_QUERIES:
+        if k in key:
+            return {"category": k, "queries": CATEGORY_QUERIES[k]}
+    return {"category": "default", "queries": CATEGORY_QUERIES["default"]}
 
 
 @router.post("/simulate")
-def simulate(data: dict):
+def simulate(req: SimulateRequest):
+    analysis = req.analysis
+    target_raw = analysis.get("productId") or analysis.get("product") or {}
+    scores = analysis.get("scores") or {}
+    target = _compact_product(target_raw)
+    competitors = [_compact_product(c) for c in req.competitors[:4]]
 
-    """
-    =========================================================
-    INPUTS
-    =========================================================
-    """
-
-    query = normalize_text(
-        data.get(
-            "query",
-            ""
-        )
+    persona_name = PERSONA_LABELS.get(req.agent, f"{req.agent} (simulated persona)")
+    system_prompt = _load_sim_prompt(persona_name, req.query)
+    user_payload = json.dumps(
+        {
+            "query": req.query,
+            "targetProduct": target,
+            "competitorProducts": competitors,
+        },
+        ensure_ascii=False,
     )
 
-    agent = data.get(
-        "agent",
-        "GPT-4o"
-    )
-
-    analysis = data.get(
-        "analysis",
-        {}
-    )
-
-    product = analysis.get(
-        "productId",
-        {}
-    )
-
-    scores = analysis.get(
-        "scores",
-        {}
-    )
-
-    ai = analysis.get(
-        "aiInsights",
-        {}
-    )
-
-    """
-    =========================================================
-    PRODUCT DATA
-    =========================================================
-    """
-
-    title = product.get(
-        "title",
-        "Unknown Product"
-    )
-
-    description = normalize_text(
-        product.get(
-            "description",
-            ""
-        )
-    )
-
-    category = normalize_text(
-        product.get(
-            "category",
-            ""
-        )
-    )
-
-    tags = [
-
-        normalize_text(tag)
-
-        for tag in product.get(
-            "tags",
-            []
-        )
-    ]
-
-    vendor = normalize_text(
-        product.get(
-            "vendor",
-            ""
-        )
-    )
-
-    product_type = normalize_text(
-        product.get(
-            "productType",
-            ""
-        )
-    )
-
-    metadata = product.get(
-        "metadata",
-        {}
-    )
-
-    title_lower = normalize_text(
-        title
-    )
-
-    """
-    =========================================================
-    PRODUCT PROFILE
-    =========================================================
-    """
-
-    combined_text = " ".join([
-
-        title_lower,
-
-        description,
-
-        category,
-
-        vendor,
-
-        product_type,
-
-        " ".join(tags),
-    ])
-
-    """
-    =========================================================
-    QUERY TOKENS
-    =========================================================
-    """
-
-    query_tokens = query.split()
-
-    """
-    =========================================================
-    QUERY INTENTS
-    =========================================================
-    """
-
-    intents = detect_query_intents(
-        query
-    )
-
-    """
-    =========================================================
-    SEMANTIC MATCH SCORE
-    =========================================================
-    """
-
-    semantic_match_score = 0
-
-    for token in query_tokens:
-
-        if token in combined_text:
-
-            semantic_match_score += 12
-
-    semantic_match_score = min(
-        semantic_match_score,
-        100
-    )
-
-    """
-    =========================================================
-    METADATA QUALITY SCORE
-    =========================================================
-    """
-
-    metadata_quality = 0
-
-    if description:
-        metadata_quality += 20
-
-    if tags:
-        metadata_quality += 20
-
-    if product.get("images"):
-        metadata_quality += 15
-
-    if vendor:
-        metadata_quality += 10
-
-    if product_type:
-        metadata_quality += 10
-
-    if metadata.get("material"):
-        metadata_quality += 10
-
-    if metadata.get("terrain"):
-        metadata_quality += 15
-
-    metadata_quality = min(
-        metadata_quality,
-        100
-    )
-
-    """
-    =========================================================
-    INTENT BONUS
-    =========================================================
-    """
-
-    intent_bonus = 0
-
-    is_minimal = (
-        "minimal" in combined_text
-    )
-
-    is_premium = (
-
-        "premium" in combined_text
-
-        or
-
-        product.get(
-            "price",
-            0
-        ) > 700
-    )
-
-    is_accessory = (
-
-        "accessory" in combined_text
-
-        or
-
-        "wax" in combined_text
-    )
-
-    is_beginner = (
-
-        "hydrogen" in combined_text
-
-        or
-
-        "starter" in combined_text
-    )
-
-    if "minimal" in intents:
-
-        if is_minimal:
-            intent_bonus += 30
-        else:
-            intent_bonus -= 10
-
-    if "premium" in intents:
-
-        if is_premium:
-            intent_bonus += 25
-
-    if "accessory" in intents:
-
-        if is_accessory:
-            intent_bonus += 35
-        else:
-            intent_bonus -= 15
-
-    if "beginner" in intents:
-
-        if is_beginner:
-            intent_bonus += 25
-
-    if "winter" in intents:
-
-        if (
-            "winter" in combined_text
-            or
-            "snow" in combined_text
-        ):
-            intent_bonus += 15
-
-    """
-    =========================================================
-    AI AGENT BONUS
-    =========================================================
-    """
-
-    agent_bonus = {
-
-        "GPT-4o Shopping": 5,
-
-        "Gemini Commerce": 4,
-
-        "Claude Shopping": 3,
-
-        "Perplexity Retail": 2,
-
-    }.get(agent, 2)
-
-    """
-    =========================================================
-    BASE SCORE
-    =========================================================
-    """
-
-    overall_score = scores.get(
-        "overallScore",
-        55
-    )
-
-    """
-    =========================================================
-    FINAL SCORE
-    =========================================================
-    """
-
-    final_score = round(
-
-        (
-            overall_score * 0.40
-        )
-
-        +
-
-        (
-            semantic_match_score * 0.30
-        )
-
-        +
-
-        (
-            metadata_quality * 0.15
-        )
-
-        +
-
-        (
-            intent_bonus
-        )
-
-        +
-
-        (
-            agent_bonus
-        )
-
-    )
-
-    final_score = max(
-        25,
-        min(
-            final_score,
-            99
-        )
-    )
-
-    """
-    =========================================================
-    VISIBILITY
-    =========================================================
-    """
-
-    visibility = (
-
-        "HIGH"
-
-        if final_score >= 85
-
-        else "MEDIUM"
-
-        if final_score >= 65
-
-        else "LOW"
-    )
-
-    """
-    =========================================================
-    TOTAL RESULTS
-    =========================================================
-    """
-
-    total_results = max(
-
-        8,
-
-        min(
-
-            25,
-
-            len(query_tokens) * 2
-
-            +
-
-            len(tags)
-
-            +
-
-            8
-        )
-    )
-
-    """
-    =========================================================
-    RANKING
-    =========================================================
-    """
-
-    ranked_at = max(
-
-        1,
-
-        int(
-
-            total_results
-
-            -
-
-            (
-                final_score / 10
+    trial_results: List[TrialOutput] = []
+    failed_trials = 0
+    failure_reasons: List[str] = []
+
+    for _ in range(req.trials):
+        try:
+            raw_text, _ = ask_llm_json(
+                system_prompt, user_payload, model=DEFAULT_MODEL, temperature=0.3, max_tokens=500
             )
-        )
-    )
-
-    """
-    =========================================================
-    WHY IT RANKED
-    =========================================================
-    """
-
-    positives = []
-
-    if "minimal" in intents and is_minimal:
-
-        positives.append({
-
-            "title":
-                "Minimal Intent Match",
-
-            "detail":
-                (
-                    "Product strongly aligns "
-                    "with simplicity-focused "
-                    "buyer intent."
-                )
-        })
-
-    if "premium" in intents and is_premium:
-
-        positives.append({
-
-            "title":
-                "Premium Positioning",
-
-            "detail":
-                (
-                    "Product aligns with "
-                    "premium shopping behavior."
-                )
-        })
-
-    if "accessory" in intents and is_accessory:
-
-        positives.append({
-
-            "title":
-                "Accessory Search Match",
-
-            "detail":
-                (
-                    "Product strongly matches "
-                    "accessory-focused search intent."
-                )
-        })
-
-    if "beginner" in intents and is_beginner:
-
-        positives.append({
-
-            "title":
-                "Beginner Friendly Match",
-
-            "detail":
-                (
-                    "Product aligns well "
-                    "with beginner shoppers."
-                )
-        })
-
-    if "winter" in intents:
-
-        positives.append({
-
-            "title":
-                "Winter Sports Relevance",
-
-            "detail":
-                (
-                    "Product contains strong "
-                    "winter commerce relevance."
-                )
-        })
-
-    if semantic_match_score >= 35:
-
-        positives.append({
-
-            "title":
-                "Strong Query Alignment",
-
-            "detail":
-                (
-                    "Product strongly matches "
-                    "buyer search language."
-                )
-        })
-
-    if metadata_quality >= 60:
-
-        positives.append({
-
-            "title":
-                "Strong Metadata Quality",
-
-            "detail":
-                (
-                    "Product metadata improves "
-                    "AI discoverability."
-                )
-        })
-
-    if len(positives) == 0:
-
-        positives.append({
-
-            "title":
-                "General Commerce Relevance",
-
-            "detail":
-                (
-                    "Product maintains moderate "
-                    "buyer-intent relevance."
-                )
-        })
-
-    """
-    =========================================================
-    NEGATIVE REASONING
-    =========================================================
-    """
-
-    negatives = []
-
-    if metadata_quality < 40:
-
-        negatives.append({
-
-            "title":
-                "Weak Metadata Structure",
-
-            "detail":
-                (
-                    "Limited product metadata "
-                    "reduces AI visibility."
-                )
-        })
-
-    if semantic_match_score < 15:
-
-        negatives.append({
-
-            "title":
-                "Low Query Alignment",
-
-            "detail":
-                (
-                    "Product weakly matches "
-                    "buyer search phrasing."
-                )
-        })
-
-    if not tags:
-
-        negatives.append({
-
-            "title":
-                "Limited Semantic Tags",
-
-            "detail":
-                (
-                    "Additional semantic tags "
-                    "could improve ranking."
-                )
-        })
-
-    """
-    =========================================================
-    DYNAMIC SEMANTIC GAPS
-    =========================================================
-    """
-
-    gaps = []
-
-    if not description:
-
-        gaps.append({
-
-            "title":
-                "Missing Product Description",
-
-            "detail":
-                (
-                    "Detailed descriptions would "
-                    "improve AI understanding."
-                )
-        })
-
-    if not tags:
-
-        gaps.append({
-
-            "title":
-                "Limited Semantic Coverage",
-
-            "detail":
-                (
-                    "Additional semantic tags "
-                    "could improve discoverability."
-                )
-        })
-
-    if not product.get("images"):
-
-        gaps.append({
-
-            "title":
-                "Missing Product Imagery",
-
-            "detail":
-                (
-                    "Visual product assets "
-                    "could improve commerce trust."
-                )
-        })
-
-    if "minimal" in intents:
-
-        gaps.append({
-
-            "title":
-                "Minimal Design Signals",
-
-            "detail":
-                (
-                    "Additional simplicity-focused "
-                    "descriptors could improve matching."
-                )
-        })
-
-    if "premium" in intents:
-
-        gaps.append({
-
-            "title":
-                "Luxury Commerce Signals",
-
-            "detail":
-                (
-                    "Advanced premium metadata "
-                    "could strengthen ranking."
-                )
-        })
-
-    if "accessory" in intents:
-
-        gaps.append({
-
-            "title":
-                "Compatibility Metadata",
-
-            "detail":
-                (
-                    "Accessory compatibility "
-                    "data is limited."
-                )
-        })
-
-    if "winter" in intents:
-
-        if not metadata.get("terrain"):
-
-            gaps.append({
-
-                "title":
-                    "Terrain Optimization",
-
-                "detail":
-                    (
-                        "Terrain-specific optimization "
-                        "data is missing."
-                    )
-            })
-
-    """
-    =========================================================
-    REMOVE DUPLICATE GAPS
-    =========================================================
-    """
-
-    unique_gaps = []
-
-    seen = set()
-
-    for gap in gaps:
-
-        if gap["title"] not in seen:
-
-            unique_gaps.append(gap)
-
-            seen.add(gap["title"])
-
-    gaps = unique_gaps[:5]
-
-    """
-    =========================================================
-    RANKING REASON
-    =========================================================
-    """
-
-    ranking_reason = (
-
-        f"{title} achieved "
-
-        f"{visibility} visibility "
-
-        f"for '{query}' "
-
-        f"due to semantic relevance, "
-
-        f"buyer-intent alignment, "
-
-        f"metadata quality, "
-
-        f"and AI-commerce optimization."
-    )
-
-    """
-    =========================================================
-    FINAL RESPONSE
-    =========================================================
-    """
+            parsed = TrialOutput.model_validate_json(raw_text)
+            trial_results.append(parsed)
+        except (ValidationError, ValueError, Exception) as exc:
+            failed_trials += 1
+            failure_reasons.append(str(exc))
+
+    degraded = len(trial_results) == 0
+    if degraded:
+        trial_results.append(_heuristic_fallback_trial(target, competitors, req.query, scores))
+
+    total_completed = len(trial_results)
+    recommended_count = sum(1 for t in trial_results if t.recommended)
+    avg_rank = round(sum(t.rank for t in trial_results) / total_completed, 2)
+    avg_conf = round(sum(t.confidenceScore for t in trial_results) / total_completed)
+    total_candidates = max(1, 1 + len(competitors))
+
+    driver_counts = Counter(attr for t in trial_results for attr in t.drivingAttributes)
+    miss_counts = Counter(attr for t in trial_results for attr in t.missedAttributes)
+    driving_attributes = [k for k, _ in driver_counts.most_common(5)]
+    missed_attributes = [k for k, _ in miss_counts.most_common(5)]
+
+    recommended_majority = recommended_count > (total_completed / 2)
+    consistency = f"{recommended_count}/{total_completed}" if not degraded else "0/0 (degraded)"
+    visibility = "HIGH" if avg_conf >= 75 else "MEDIUM" if avg_conf >= 50 else "LOW"
 
     return {
-
-        "query":
-            query,
-
-        "agent":
-            agent,
-
-        "product":
-            title,
-
-        "rankedAt":
-            ranked_at,
-
-        "totalResults":
-            total_results,
-
-        "confidenceScore":
-            final_score,
-
-        "visibilityScore":
-            final_score,
-
-        "semanticMatch":
-            visibility,
-
-        "llmVisibility":
-            visibility,
-
-        "rankingConfidence":
-            final_score,
-
-        "rankingReason":
-            ranking_reason,
-
-        "reason":
-            ai.get(
-                "summary",
-                "Moderate AI visibility."
-            ),
-
-        "positives":
-            positives[:4],
-
-        "negatives":
-            negatives[:3],
-
-        "gaps":
-            gaps,
-
-        "recommendedProducts": [
-
-            {
-                "title":
-                    title,
-
-                "score":
-                    final_score,
-            }
-        ],
+        "isPersonaSimulation": True,
+        "personaDisclaimer": (
+            f"Simulated using prompt-configured '{persona_name}' — NOT the live commercial AI product."
+        ),
+        "status": "degraded" if degraded else "ok",
+        "degradedReason": "; ".join(failure_reasons[:2]) if degraded else None,
+        "query": req.query,
+        "agent": req.agent,
+        "product": target["title"],
+        "recommended": recommended_majority,
+        "recommendedCount": recommended_count,
+        "totalTrials": req.trials,
+        "completedTrials": total_completed,
+        "failedTrials": failed_trials,
+        "consistency": consistency,
+        "rank": avg_rank,
+        "rankedAt": round(avg_rank),
+        "totalResults": total_candidates,
+        "confidenceScore": avg_conf,
+        "visibilityScore": avg_conf,
+        "semanticMatch": visibility,
+        "llmVisibility": visibility,
+        "rankingConfidence": avg_conf,
+        "drivingAttributes": driving_attributes,
+        "missedAttributes": missed_attributes,
+        "rankingReason": trial_results[0].reasoning,
+        "reason": trial_results[0].reasoning,
+        "positives": [{"title": a, "detail": f"Cited as decision driver for '{req.query}'"} for a in driving_attributes],
+        "negatives": [{"title": a, "detail": f"Cited as gap/miss for '{req.query}'"} for a in missed_attributes],
+        "gaps": [{"title": a, "detail": f"Missing or weak signal for '{req.query}'"} for a in missed_attributes],
+        "competitorsEvaluated": [c["title"] for c in competitors],
+        "recommendedProducts": [{"title": target["title"], "score": avg_conf}],
     }

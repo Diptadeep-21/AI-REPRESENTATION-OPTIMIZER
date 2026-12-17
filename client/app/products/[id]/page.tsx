@@ -1,8 +1,10 @@
 "use client";
 
-import { useQuery } from "@tanstack/react-query";
+import { useState, useEffect } from "react";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useParams, useRouter } from "next/navigation";
 import { getProductAnalysis } from "@/services/productAnalysisService";
+import { compareBeforeAfter } from "@/services/analysisService";
 
 // ── Score key formatting ────────────────────────────────────────────────────
 const SCORE_LABELS: Record<string, { label: string; color: string }> = {
@@ -10,8 +12,9 @@ const SCORE_LABELS: Record<string, { label: string; color: string }> = {
   semanticScore:        { label: "Semantic",        color: "#b89ee8" },
   trustScore:           { label: "Trust",           color: "#e8a838" },
   discoverabilityScore: { label: "Discoverability", color: "#3ecf8e" },
-  schemaScore:          { label: "Schema",          color: "#5ed8b4" },
-  contentScore:         { label: "Content",         color: "#e08a55" },
+  conversionRiskScore:  { label: "Conversion Risk", color: "#e05555" },
+  mediaScore:           { label: "Media",           color: "#5ed8b4" },
+  metadataScore:        { label: "Metadata",        color: "#e08a55" },
 };
 
 const PLATFORM_ICONS: Record<string, string> = {
@@ -79,6 +82,7 @@ function SkeletonBlock({ h = 80, w = "100%" }: { h?: number; w?: string }) {
 export default function ProductDetailsPage() {
   const params = useParams();
   const router = useRouter();
+  const queryClient = useQueryClient();
   const productId = params.id as string;
 
   const { data: analysis, isLoading, isError } = useQuery({
@@ -86,7 +90,38 @@ export default function ProductDetailsPage() {
     queryFn: () => getProductAnalysis(productId),
   });
 
+  const [editTitle, setEditTitle] = useState("");
+  const [editDesc, setEditDesc] = useState("");
+  const [comparing, setComparing] = useState(false);
+  const [comparison, setComparison] = useState<any>(null);
+
+  useEffect(() => {
+    if (analysis?.productId) {
+      setEditTitle((prev) => prev || analysis.productId.title || "");
+      setEditDesc((prev) => prev || analysis.productId.description || "");
+    }
+  }, [analysis]);
+
+  const handleCompare = async () => {
+    try {
+      setComparing(true);
+      const res = await compareBeforeAfter(productId, {
+        title: editTitle,
+        description: editDesc,
+      });
+      setComparison(res);
+      queryClient.invalidateQueries({ queryKey: ["product-analysis", productId] });
+    } catch (e) {
+      console.error("Comparison failed", e);
+    } finally {
+      setComparing(false);
+    }
+  };
+
   const ai = analysis?.aiInsights;
+  const isDegraded = analysis?.status === "degraded" || ai?.status === "degraded";
+  const deterministicFindings: any[] = analysis?.deterministicFindings ?? [];
+  const rankedSuggestions: any[] = analysis?.rankedSuggestions ?? [];
   const scores = analysis?.scores ?? {};
   const priority = ai?.improvementPriority ?? "MEDIUM";
   const priCfg = PRIORITY_CONFIG[priority] ?? PRIORITY_CONFIG.MEDIUM;
@@ -344,6 +379,12 @@ export default function ProductDetailsPage() {
           <div className="pdp-error">⚠ Failed to load product analysis — check your server.</div>
         )}
 
+        {isDegraded && (
+          <div style={{ padding: "12px 16px", borderRadius: 12, background: "rgba(232,168,56,0.1)", border: "1px solid rgba(232,168,56,0.3)", color: "var(--amber)", fontSize: 13 }}>
+            ⚠ Degraded result (deterministic-only): {analysis?.degradedReason || ai?.degradedReason || "LLM evaluation unavailable"}
+          </div>
+        )}
+
         {/* ── Hero card ── */}
         <div className="pdp-hero">
           {isLoading ? (
@@ -453,36 +494,112 @@ export default function ProductDetailsPage() {
           </div>
         )}
 
-        {/* ── Issues + Fixes ── */}
+        {/* ── Deterministic Findings vs Ranked Suggestions (strictly separated from AI-judged) ── */}
         <div className="pdp-two">
           <div className="pdp-panel">
-            <div className="pdp-panel-title" style={{ color: "var(--red)" }}>AI visibility issues</div>
+            <div className="pdp-panel-title" style={{ color: "var(--red)" }}>Deterministic Findings (Rule Engine)</div>
             {isLoading
               ? [1, 2, 3].map((i) => <SkeletonBlock key={i} h={52} />)
-              : analysis?.issues?.length === 0
-                ? <div className="pdp-empty-note">No issues found.</div>
-                : analysis?.issues?.map((issue: string, i: number) => (
-                  <div className="pdp-issue-item" key={i}>
-                    <span className="pdp-issue-dot" />
-                    {issue}
+              : deterministicFindings.length > 0
+                ? deterministicFindings.map((f: any, i: number) => (
+                  <div className="pdp-issue-item" key={i} style={{ flexDirection: "column", alignItems: "flex-start", gap: 4 }}>
+                    <div style={{ fontSize: 12, fontWeight: 500, color: "var(--ink)" }}>
+                      [{f.severity?.toUpperCase()}] {f.ruleId}: {f.message}
+                    </div>
+                    <div style={{ fontSize: 11, color: "var(--ink2)", fontFamily: "var(--font-mono)" }}>
+                      Evidence: {f.evidence?.field} = {JSON.stringify(f.evidence?.value)}
+                    </div>
                   </div>
                 ))
+                : analysis?.issues?.length === 0
+                  ? <div className="pdp-empty-note">No deterministic issues found.</div>
+                  : analysis?.issues?.map((issue: string, i: number) => (
+                    <div className="pdp-issue-item" key={i}>
+                      <span className="pdp-issue-dot" />
+                      {issue}
+                    </div>
+                  ))
             }
           </div>
 
           <div className="pdp-panel">
-            <div className="pdp-panel-title" style={{ color: "var(--blue)" }}>AI optimization actions</div>
+            <div className="pdp-panel-title" style={{ color: "var(--blue)" }}>Ranked Fixes (Impact × Effort)</div>
             {isLoading
               ? [1, 2, 3].map((i) => <SkeletonBlock key={i} h={52} />)
-              : analysis?.recommendations?.length === 0
-                ? <div className="pdp-empty-note">No recommendations yet.</div>
-                : analysis?.recommendations?.map((rec: string, i: number) => (
-                  <div className="pdp-rec-item" key={i}>
-                    <span className="pdp-rec-dot" />
-                    {rec}
+              : rankedSuggestions.length > 0
+                ? rankedSuggestions.map((s: any, i: number) => (
+                  <div className="pdp-rec-item" key={i} style={{ flexDirection: "column", alignItems: "flex-start", gap: 4 }}>
+                    <div style={{ fontSize: 12, fontWeight: 500, color: "var(--ink)" }}>
+                      #{i + 1} · {s.action}
+                    </div>
+                    <div style={{ fontSize: 11, color: "var(--ink2)", fontFamily: "var(--font-mono)" }}>
+                      Finding: {s.findingId} · Impact: +{s.estimatedImpact} · Priority: {s.priorityScore}
+                    </div>
                   </div>
                 ))
+                : analysis?.recommendations?.length === 0
+                  ? <div className="pdp-empty-note">No recommendations yet.</div>
+                  : analysis?.recommendations?.map((rec: string, i: number) => (
+                    <div className="pdp-rec-item" key={i}>
+                      <span className="pdp-rec-dot" />
+                      {rec}
+                    </div>
+                  ))
             }
+          </div>
+        </div>
+
+        {/* ── Before / After Copy Comparison ── */}
+        <div className="pdp-panel">
+          <div className="pdp-panel-title" style={{ color: "var(--green)" }}>Before / After Optimization Lab</div>
+          <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
+            <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+              {ai?.optimizedTitle && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setEditTitle(ai.optimizedTitle);
+                    if (ai.optimizedDescription) setEditDesc(ai.optimizedDescription);
+                  }}
+                  style={{ padding: "6px 12px", borderRadius: 8, border: "1px solid var(--border-mid)", background: "var(--surface2)", color: "var(--ink)", fontSize: 12, cursor: "pointer" }}
+                >
+                  Apply AI-Suggested Copy
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={handleCompare}
+                disabled={comparing}
+                style={{ padding: "6px 14px", borderRadius: 8, border: "none", background: "var(--green)", color: "#111", fontSize: 12, fontWeight: 500, cursor: "pointer" }}
+              >
+                {comparing ? "Re-running pipeline..." : "Save Edit, Re-run & Compare"}
+              </button>
+            </div>
+            <input
+              value={editTitle}
+              onChange={(e) => setEditTitle(e.target.value)}
+              placeholder="Product title"
+              style={{ width: "100%", padding: "10px 12px", borderRadius: 8, border: "1px solid var(--border-mid)", background: "var(--surface2)", color: "var(--ink)", fontSize: 13 }}
+            />
+            <textarea
+              value={editDesc}
+              onChange={(e) => setEditDesc(e.target.value)}
+              rows={4}
+              placeholder="Product description"
+              style={{ width: "100%", padding: "10px 12px", borderRadius: 8, border: "1px solid var(--border-mid)", background: "var(--surface2)", color: "var(--ink)", fontSize: 13 }}
+            />
+            {comparison && (
+              <div style={{ padding: 12, borderRadius: 10, background: "var(--surface2)", border: "1px solid var(--border-mid)", fontSize: 12 }}>
+                <div style={{ fontWeight: 500, marginBottom: 6 }}>
+                  Snapshot Comparison (v{comparison.before?.version} → v{comparison.after?.version})
+                </div>
+                <div style={{ display: "flex", gap: 16, flexWrap: "wrap", fontFamily: "var(--font-mono)" }}>
+                  <span>Overall: {comparison.before?.scores?.overallScore} → {comparison.after?.scores?.overallScore} ({comparison.scoreDiff?.overall >= 0 ? "+" : ""}{comparison.scoreDiff?.overall})</span>
+                  <span>Discoverability: {comparison.before?.scores?.discoverabilityScore} → {comparison.after?.scores?.discoverabilityScore} ({comparison.scoreDiff?.discoverability >= 0 ? "+" : ""}{comparison.scoreDiff?.discoverability})</span>
+                  <span>Trust: {comparison.before?.scores?.trustScore} → {comparison.after?.scores?.trustScore} ({comparison.scoreDiff?.trust >= 0 ? "+" : ""}{comparison.scoreDiff?.trust})</span>
+                </div>
+              </div>
+            )}
           </div>
         </div>
 

@@ -1,66 +1,25 @@
-import Store
-  from "../models/Store";
+import Store from "../models/Store";
+import { validateAndNormalizeStoreUrl } from "../utils/ssrf";
 
-/*
- =====================================
- CREATE STORE
- =====================================
-*/
+export const createStoreService = async (userId: string, storeData: any) => {
+  const existingStore = await Store.findOne({ owner: userId });
+  if (existingStore) {
+    throw new Error("Merchant already has a store");
+  }
 
-export const createStoreService =
-  async (
-    userId: string,
-    storeData: any
-  ) => {
+  const normalized = await validateAndNormalizeStoreUrl(
+    storeData.shopifyDomain || storeData.storeUrl || ""
+  );
 
-    console.log(
-      "NEW STORE SERVICE RUNNING"
-    );
+  return await Store.create({
+    storeName: storeData.storeName || normalized.hostname,
+    shopifyDomain: normalized.hostname,
+    accessToken: storeData.accessToken || "",
+    isConnected: true,
+    owner: userId,
+  });
+};
 
-    console.log(
-      "USER ID:",
-      userId
-    );
-
-    const existingStore =
-      await Store.findOne({
-
-        owner: userId,
-      });
-
-    console.log(
-      "EXISTING STORE:",
-      existingStore
-    );
-
-    if (existingStore) {
-
-      throw new Error(
-        "Merchant already has a store"
-      );
-    }
-
-    return await Store.create({
-
-      ...storeData,
-
-      owner: userId,
-    });
-  };
-
-/*
- =====================================
- GET CURRENT MERCHANT STORE
- =====================================
-*/
-
-export const getAllStoresService =
-  async (
-    userId: string
-  ) => {
-
-    return await Store.find({
-
-      owner: userId,
-    });
-  };
+export const getAllStoresService = async (userId: string) => {
+  return await Store.find({ owner: userId }).select("-accessToken");
+};
