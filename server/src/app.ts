@@ -92,9 +92,12 @@ export function createApp() {
 
 if (require.main === module) {
   const app = createApp();
-  connectDB().then(() => {
-    app.listen(env.PORT, () => {
-      logger.info({ port: env.PORT }, "Server running");
+  app.listen(env.PORT, () => {
+    logger.info({ port: env.PORT }, "Server listening");
+    connectDB().then((connected) => {
+      if (!connected) {
+        logger.error("Server running in degraded state: MongoDB unavailable");
+      }
     });
   });
 }

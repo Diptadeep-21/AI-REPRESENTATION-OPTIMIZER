@@ -1,0 +1,34 @@
+services:
+  - type: web
+    name: merchanta-ai-backend
+    runtime: node
+    rootDir: server
+    buildCommand: npm install --include=dev && npm run build
+    startCommand: npm start
+    healthCheckPath: /health
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: PORT
+        value: 5000
+      - key: MONGO_URI
+        sync: false
+      - key: JWT_SECRET
+        sync: false
+      - key: AI_ENGINE_URL
+        value: https://merchanta-ai-engine.onrender.com
+      - key: CORS_ORIGINS
+        value: https://merchanta-ai-frontend.vercel.app,http://localhost:3000
+
+  - type: web
+    name: merchanta-ai-engine
+    runtime: python
+    rootDir: ai-engine
+    buildCommand: pip install -r requirements.txt
+    startCommand: uvicorn app.main:app --host 0.0.0.0 --port $PORT
+    healthCheckPath: /
+    envVars:
+      - key: GROQ_API_KEY
+        sync: false
+      - key: LLM_MODEL
+        value: llama-3.3-70b-versatile
